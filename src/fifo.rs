@@ -177,8 +177,13 @@ impl FifoPacket4 {
         ((self.temp_data1 as u16) << 8) | self.temp_data0 as u16
     }
 
+    /// The packet's timestamp field, regardless of the header's timestamp flags.
+    pub fn timestamp_raw(&self) -> u16 {
+        ((self.timestamp_h as u16) << 8) | self.timestamp_l as u16
+    }
+
     pub fn timestamp(&self) -> Timestamp {
-        let timestamp = ((self.timestamp_h as u16) << 8) | self.timestamp_l as u16;
+        let timestamp = self.timestamp_raw();
         match self.fifo_header().has_timestamp_fsync().value() {
             0b10 => Timestamp::OdrTimestamp(timestamp),
             0b11 => Timestamp::FsyncTimestamp(timestamp),
