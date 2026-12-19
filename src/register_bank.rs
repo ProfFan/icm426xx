@@ -71,6 +71,76 @@ pub struct RegAccessor<'s, 'b, R, BUS, const BANK: RegisterBank>(
     PhantomData<R>,
 );
 
+/// A read-modify-write of one 8-bit register, detached from its register type.
+///
+/// Built with [`RegAccessor::mutation`] and applied in order with
+/// [`Registers::apply_mutations`].
+pub struct Mutation<const BANK: RegisterBank> {
+    register_id: u8,
+    /// Zero in the bits to overwrite, one elsewhere.
+    keep_mask: u8,
+    value: u8,
+}
+
+impl<R, BUS, const BANK: RegisterBank> RegAccessor<'_, '_, R, BUS, BANK> {
+    /// Records the field changes `f` makes, leaving every other bit as read.
+    ///
+    /// `f` runs twice, on all-zero and all-one registers, to tell which bits it
+    /// sets. It must set the same bits both times.
+    pub fn mutation<F>(&mut self, mut f: F) -> Mutation<BANK>
+    where
+        R: Register + Writable,
+        F: FnMut(&mut R::Write) -> &mut R::Write,
+    {
+        debug_assert_eq!(R::LEN, 1);
+        let mut from_zero = R::write();
+        let mut from_ones = R::write();
+        <R as Writable>::buffer(&mut from_ones).fill(0xff);
+        f(&mut from_zero);
+        f(&mut from_ones);
+        let value = <R as Writable>::buffer(&mut from_zero)[1];
+        let ones = <R as Writable>::buffer(&mut from_ones)[1];
+        Mutation {
+            register_id: R::ID,
+            keep_mask: !value & ones,
+            value,
+        }
+    }
+}
+
+#[cfg(feature = "async")]
+impl<BUS: async_spi::SpiDevice<u8>, const BANK: RegisterBank> Registers<'_, BUS, BANK> {
+    /// Applies each mutation in order as a read-modify-write.
+    pub async fn apply_mutations(
+        &mut self,
+        mutations: &[Mutation<BANK>],
+    ) -> Result<(), BUS::Error> {
+        for m in mutations {
+            let mut buf = [m.register_id | 0x80, 0];
+            async_spi::SpiDevice::transfer_in_place(&mut *self.bus, &mut buf).await?;
+            buf[0] = m.register_id;
+            buf[1] = buf[1] & m.keep_mask | m.value;
+            async_spi::SpiDevice::write(&mut *self.bus, &buf).await?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(feature = "async"))]
+impl<BUS: spi::SpiDevice<u8>, const BANK: RegisterBank> Registers<'_, BUS, BANK> {
+    /// Applies each mutation in order as a read-modify-write.
+    pub fn apply_mutations(&mut self, mutations: &[Mutation<BANK>]) -> Result<(), BUS::Error> {
+        for m in mutations {
+            let mut buf = [m.register_id | 0x80, 0];
+            self.bus.transfer_in_place(&mut buf)?;
+            buf[0] = m.register_id;
+            buf[1] = buf[1] & m.keep_mask | m.value;
+            self.bus.write(&buf)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(not(feature = "async"))]
 impl<R, BUS, const BANK: RegisterBank> RegAccessor<'_, '_, R, BUS, BANK>
 where
@@ -297,96 +367,8 @@ macro_rules! impl_register {
                             $(
                                 #[$field_doc]
                                 pub fn $field(&self) -> $ty {
-                                    use core::mem::size_of;
-                                    use crate::register_bank::FromBytes;
-
-                                    // The index (in the register data) of the first
-                                    // byte that contains a part of this field.
-                                    const START: usize = $first_bit / 8;
-
-                                    // The index (in the register data) of the byte
-                                    // after the last byte that contains a part of this
-                                    // field.
-                                    const END: usize = $last_bit  / 8 + 1;
-
-                                    // The number of bytes in the register data that
-                                    // contain part of this field.
-                                    const LEN: usize = END - START;
-
-                                    // Get all bytes that contain our field. The field
-                                    // might fill out these bytes completely, or only
-                                    // some bits in them.
-                                    let mut bytes = [0; LEN];
-                                    bytes[..LEN].copy_from_slice(
-                                        &self.0[START+HEADER_LEN .. END+HEADER_LEN]
-                                    );
-
-                                    // Before we can convert the field into a number and
-                                    // return it, we need to shift it, to make sure
-                                    // there are no other bits to the right of it. Let's
-                                    // start by determining the offset of the field
-                                    // within a byte.
-                                    const OFFSET_IN_BYTE: usize = $first_bit % 8;
-
-                                    if OFFSET_IN_BYTE > 0 {
-                                        // Shift the first byte. We always have at least
-                                        // one byte here, so this always works.
-                                        bytes[0] >>= OFFSET_IN_BYTE;
-
-                                        // If there are more bytes, let's shift those
-                                        // too.
-                                        // We need to allow exceeding bitshifts in this
-                                        // loop, as we run into that if `OFFSET_IN_BYTE`
-                                        // equals `0`. Please note that we never
-                                        // actually encounter that at runtime, due to
-                                        // the if condition above.
-                                        let mut i = 1;
-                                        #[allow(arithmetic_overflow)]
-                                        while i < LEN {
-                                            bytes[i - 1] |=
-                                                bytes[i] << 8 - OFFSET_IN_BYTE;
-                                            bytes[i] >>= OFFSET_IN_BYTE;
-                                            i += 1;
-                                        }
-                                    }
-
-                                    // If the field didn't completely fill out its last
-                                    // byte, we might have bits from unrelated fields
-                                    // there. Let's erase those before doing the final
-                                    // conversion into the field's data type.
-                                    const SIZE_IN_BITS: usize =
-                                        $last_bit - $first_bit + 1;
-                                    const BITS_ABOVE_FIELD: usize =
-                                        8 - (SIZE_IN_BITS % 8);
-                                    const SIZE_IN_BYTES: usize =
-                                        (SIZE_IN_BITS - 1) / 8 + 1;
-                                    const LAST_INDEX: usize =
-                                        SIZE_IN_BYTES - 1;
-                                    if BITS_ABOVE_FIELD < 8 {
-                                        // Need to allow exceeding bitshifts to make the
-                                        // compiler happy. They're never actually
-                                        // encountered at runtime, due to the if
-                                        // condition.
-                                        #[allow(arithmetic_overflow)]
-                                        {
-                                            bytes[LAST_INDEX] <<= BITS_ABOVE_FIELD;
-                                            bytes[LAST_INDEX] >>= BITS_ABOVE_FIELD;
-                                        }
-                                    }
-
-                                    // Now all that's left is to convert the bytes into
-                                    // the field's type. Please note that methods for
-                                    // converting numbers to/from bytes are coming to
-                                    // stable Rust, so we might be able to remove our
-                                    // custom infrastructure here. Tracking issue:
-                                    // https://github.com/rust-lang/rust/issues/52963
-                                    let bytes = if bytes.len() > size_of::<$ty>() {
-                                        &bytes[..size_of::<$ty>()]
-                                    }
-                                    else {
-                                        &bytes
-                                    };
-                                    <$ty as FromBytes>::from_bytes(bytes)
+                                    let [_, b] = self.0;
+                                    crate::register_bank::get_bits(b, $first_bit, $last_bit)
                                 }
                             )*
                         }
@@ -410,115 +392,8 @@ macro_rules! impl_register {
                             $(
                                 #[$field_doc]
                                 pub fn $field(&mut self, value: $ty) -> &mut Self {
-                                    use crate::register_bank::ToBytes;
-
-                                    // Convert value into bytes
-                                    let source = <$ty as ToBytes>::to_bytes(value);
-
-                                    // Now, let's figure out where the bytes are located
-                                    // within the register array.
-                                    const START:          usize = $first_bit / 8;
-                                    const END:            usize = $last_bit  / 8 + 1;
-                                    const OFFSET_IN_BYTE: usize = $first_bit % 8;
-
-                                    // Also figure out the length of the value in bits.
-                                    // That's going to come in handy.
-                                    const LEN: usize = $last_bit - $first_bit + 1;
-
-
-                                    // We need to track how many bits are left in the
-                                    // value overall, and in the value's current byte.
-                                    let mut bits_left         = LEN;
-                                    let mut bits_left_in_byte = 8;
-
-                                    // We also need to track how many bits have already
-                                    // been written to the current target byte.
-                                    let mut bits_written_to_byte = 0;
-
-                                    // Now we can take the bytes from the value, shift
-                                    // them, mask them, and write them into the target
-                                    // array.
-                                    let mut source_i  = 0;
-                                    let mut target_i  = START;
-                                    while target_i < END {
-                                        // Values don't always end at byte boundaries,
-                                        // so we need to mask the bytes when writing to
-                                        // the slice.
-                                        // Let's start out assuming we can write to the
-                                        // whole byte of the slice. This will be true
-                                        // for the middle bytes of our value.
-                                        let mut mask = 0xff;
-
-                                        // Let's keep track of the offset we're using to
-                                        // write to this byte. We're going to need it.
-                                        let mut offset_in_this_byte = 0;
-
-                                        // If this is the first byte we're writing to
-                                        // the slice, we need to remove the lower bits
-                                        // of the mask.
-                                        if target_i == START {
-                                            mask <<= OFFSET_IN_BYTE;
-                                            offset_in_this_byte = OFFSET_IN_BYTE;
-                                        }
-
-                                        // If this is the last byte we're writing to the
-                                        // slice, we need to remove the higher bits of
-                                        // the mask. Please note that we could be
-                                        // writing to _both_ the first and the last
-                                        // byte.
-                                        if target_i == END - 1 {
-                                            let shift =
-                                                8 - bits_left - offset_in_this_byte;
-                                            mask <<= shift;
-                                            mask >>= shift;
-                                        }
-
-                                        mask <<= bits_written_to_byte;
-
-                                        // Read the value from `source`
-                                        let value = source[source_i]
-                                            >> 8 - bits_left_in_byte
-                                            << offset_in_this_byte
-                                            << bits_written_to_byte;
-
-                                        // Zero the target bits in the slice, then write
-                                        // the value.
-                                        self.0[HEADER_LEN + target_i] &= !mask;
-                                        self.0[HEADER_LEN + target_i] |= value & mask;
-
-                                        // The number of bits that were expected to be
-                                        // written to the target byte.
-                                        let bits_needed = mask.count_ones() as usize;
-
-                                        // The number of bits we actually wrote to the
-                                        // target byte.
-                                        let bits_used = bits_needed.min(
-                                            bits_left_in_byte - offset_in_this_byte
-                                        );
-
-                                        bits_left -= bits_used;
-                                        bits_written_to_byte += bits_used;
-
-                                        // Did we use up all the bits in the source
-                                        // byte? If so, we can move on to the next one.
-                                        if bits_left_in_byte > bits_used {
-                                            bits_left_in_byte -= bits_used;
-                                        }
-                                        else {
-                                            bits_left_in_byte =
-                                                8 - (bits_used - bits_left_in_byte);
-
-                                            source_i += 1;
-                                        }
-
-                                        // Did we write all the bits in the target byte?
-                                        // If so, we can move on to the next one.
-                                        if bits_used == bits_needed {
-                                            target_i += 1;
-                                            bits_written_to_byte = 0;
-                                        }
-                                    }
-
+                                    let [_, b] = &mut self.0;
+                                    crate::register_bank::set_bits(b, value, $first_bit, $last_bit);
                                     self
                                 }
                             )*
@@ -903,58 +778,15 @@ impl_register! {
     }
 }
 
-/// Internal trait used by `impl_registers!`
-trait FromBytes {
-    fn from_bytes(bytes: &[u8]) -> Self;
+// Every register is one byte wide, so a field never spans bytes.
+
+/// Writes `value` into bits `first_bit..=last_bit` of `buf`.
+pub(crate) fn set_bits(buf: &mut u8, value: u8, first_bit: u8, last_bit: u8) {
+    let mask = (0xff_u8 << first_bit) & (0xff_u8 >> (7 - last_bit));
+    *buf = *buf & !mask | (value << first_bit) & mask;
 }
 
-/// Internal trait used by `impl_registers!`
-trait ToBytes {
-    type Bytes;
-
-    fn to_bytes(self) -> Self::Bytes;
-}
-
-/// Internal macro used to implement `FromBytes`/`ToBytes`
-macro_rules! impl_bytes {
-    ($($ty:ty,)*) => {
-        $(
-            impl FromBytes for $ty {
-                fn from_bytes(bytes: &[u8]) -> Self {
-                    let mut val = 0;
-
-                    for (i, &b) in bytes.iter().enumerate() {
-                        val |= (b as $ty) << (i * 8);
-                    }
-
-                    val
-                }
-            }
-
-            impl ToBytes for $ty {
-                type Bytes = [u8; ::core::mem::size_of::<$ty>()];
-
-                fn to_bytes(self) -> Self::Bytes {
-                    let mut bytes = [0; ::core::mem::size_of::<$ty>()];
-
-                    for (i, b) in bytes.iter_mut().enumerate() {
-                        let shift = 8 * i;
-                        let mask  = 0xff << shift;
-
-                        *b = ((self & mask) >> shift) as u8;
-                    }
-
-                    bytes
-                }
-            }
-        )*
-    }
-}
-
-impl_bytes! {
-    u8,
-    u16,
-    u32,
-    u64,
-    u128,
+/// Reads bits `first_bit..=last_bit` of `value`.
+pub(crate) fn get_bits(value: u8, first_bit: u8, last_bit: u8) -> u8 {
+    (value >> first_bit) & (0xff_u8 >> (7 - last_bit))
 }
