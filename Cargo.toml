@@ -19,7 +19,7 @@ embedded-hal-async = { version = "1.0", optional = true }
 [dev-dependencies]
 embedded-hal-mock = { version = "0.11.*", features = ["embedded-hal-async"] }
 embedded-hal-bus = { version = ">=0.2.*", features = ["async"] }
-async-std = { version = "1.12.*", features = ["attributes"] }
+async-std = { version = "1.13", features = ["attributes"] }
 
 [features]
 default = []
